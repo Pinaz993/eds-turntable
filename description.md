@@ -197,7 +197,7 @@ function, so they cannot disagree. Highest priority first:
 | State      | Meaning                                              | LED                 | Accepts moves |
 |------------|------------------------------------------------------|---------------------|---------------|
 | `shutdown` | Shutdown in progress                                 | red/blue alternating | no           |
-| `error`    | Machine can't take commands; `message` and `recoverable` fields included. See "Errors" | red flashing | no |
+| `error`    | Machine can't take commands; `message`, `errors`, `recoverable` and `remedy` fields included. See "Errors" | red flashing | no |
 | `estop`    | E-stop engaged                                       | red/yellow alternating | no         |
 | `booting`  | Starting up, recovering after an e-stop clear, or LinuxCNC unreachable for 2 s+ | solid red | no |
 | `moving`   | A move is executing                                  | solid blue          | no            |
@@ -219,7 +219,7 @@ to whatever the current state calls for.
 
 | Event            | Audience     | Payload |
 |------------------|--------------|---------|
-| `machine_status` | all clients (state changes), or sender only (reply to `get_state`) | `{"state": "<state>"}`; `error` adds `"message"` and `"recoverable"` (bool) |
+| `machine_status` | all clients (state changes), or sender only (reply to `get_state`) | `{"state": "<state>"}`; `error` adds `"message"` (the top error), `"errors"` (up to two messages, most important first), `"recoverable"` (bool, false if any shown error needs a restart) and `"remedy"` (`"estop"`, `"power_button"` or `"restart"`, for the top error) |
 | `move_started`   | all          | `{"degrees": 210, "direction": "CCW"}` |
 | `move_complete`  | all          | `{}` |
 | `move_error`     | sender only  | `{"message": "..."}` |
@@ -243,7 +243,7 @@ CCW moves are sent to LinuxCNC as negative degrees, formatted fixed-point
 ### E-stop handling
 `_monitor_estop` polls LinuxCNC every 0.25 s.
 - E-stop engaged → the bridge's busy flag is cleared (any move in progress is dead),
-  recoverable errors are cleared (below), state `estop`, LED + broadcast.
+  recoverable errors are cleared (below; unrecoverable ones stay), state `estop`, LED + broadcast.
 - E-stop cleared → state `booting`, full `bridge.startup_sequence()` rerun, then `ready`
   (or `error` if that fails).
 - A move cut short by an e-stop is detected by the bridge (`_wait_for_move` returns
@@ -256,7 +256,16 @@ CCW moves are sent to LinuxCNC as negative degrees, formatted fixed-point
   calls `teleop_enable(False)` and waits for joint mode first.
 
 ### Errors
-`on_error(message, recoverable=True)`. Only the first error is kept; later ones are ignored.
+`on_error(message, recoverable=True, kind='fault')`. Up to two errors are kept and shown (`MAX_ERRORS`);
+every error is logged when it happens, shown or not.
+- **Priority.** A failed shutdown (`kind='shutdown'`) outranks an unrecoverable error, which outranks
+  an ordinary recoverable one. A new error is kept if there is a free slot or it outranks the lowest
+  kept error. Ties go to the older error, the likelier root cause. Repeats of a message already shown
+  are ignored. Nothing is announced for an error that isn't kept. An unrecoverable error is therefore
+  never pushed out by a recoverable one.
+- **One instruction.** The page shows each error on its own line, then a single instruction, taken from the
+  top error's `remedy`: `estop` ("Press and release the e-stop to try again"), `power_button`
+  ("Press the power button to try again") or `restart` ("Restart the turntable").
 - **Recoverable** (default): faults in the machine, such as a refused command or a failed
   move. Pressing the e-stop **clears** the error (like a fault reset on a real machine);
   releasing it reruns the full startup sequence. If the fault is still there, the error
@@ -269,8 +278,7 @@ CCW moves are sent to LinuxCNC as negative degrees, formatted fixed-point
   text mentions a following error or drive fault, which is a guess at the cause.
 - **Not recoverable**: no network address on eth0, LinuxCNC never reachable at startup, or a
   crashed server thread. An e-stop can't help; restart.
-- The page says which applies: "Press and release the e-stop to try again" or "Restart the
-  turntable".
+- An e-stop clears every recoverable error and leaves the rest.
 - Errors where LinuxCNC itself is unreachable (NML never came up) can't be cleared this
   way, since the e-stop can't be read either. Restart.
 
@@ -280,8 +288,11 @@ Only the word `shutdown` sent over the control socket (`/run/turntable/control.s
 sockets to flush, `sudo -n /usr/sbin/shutdown -h now` (`sudoers.d/turntable-shutdown` grants exactly that
 command; install it with `visudo -cf` first, then `install -m 0440`). If the command fails
 (missing sudoers entry, timeout), the shutdown state is withdrawn and the machine reports a
-recoverable `error` instead of sitting on "Shutting down" while still powered. A second
-request while one is in progress is ignored. SIGTERM/SIGINT
+`shutdown`-kind `error` instead of sitting on "Shutting down" while still powered. It leads the
+error list, even with another error already showing, so the page tells the user the button
+didn't work, with "Press the power button to try again". Each shutdown attempt first removes any
+earlier shutdown failure, so a retry never stacks duplicates or leaves a stale one. The e-stop clears
+it too. A second request while one is in progress is ignored. SIGTERM/SIGINT
 (systemd stop/restart, a deployment, Ctrl-C) only make the server exit.
 
 **As deployed, the sudoers rule is redundant.** Raspberry Pi OS gives the account made in the
@@ -323,8 +334,9 @@ What keeps the unit running unattended, and what each piece does and does not co
   if announcing a move fails, the flag is released. A timed-out move is sent `abort`.
   The LinuxCNC error channel is drained before each move, so messages LinuxCNC posted itself
   (e-stop reset, enabling, homing) can't be blamed on the next move.
-- **Errors.** `on_error` records the first error atomically, so concurrent failures can't
-  overwrite each other or double-announce.
+- **Errors.** `on_error` ranks and records errors atomically, so concurrent failures can't
+  overwrite each other or double-announce. The error list is replaced, never edited in place,
+  so `_current_state()` always reads a complete snapshot.
 - **LED.** One expiry timer at a time (a newer status cancels the old one; timers are
   daemons), all LED changes under a lock, and a rejected-command flash never replaces an
   e-stop, error or shutdown indication.

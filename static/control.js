@@ -53,14 +53,20 @@
     },
     error: {
       title: 'System error',
-      detail: ({ message, recoverable }) => (message ? `${message} ` : '') + (recoverable
-        ? 'Press and release the e-stop to try again, or restart the turntable.'
-        : 'Restart the turntable to recover.'),
+      // Each error on its own line, then the one instruction the server picked.
+      detail: ({ errors, remedy }) => [...errors, REMEDY_COPY[remedy] || REMEDY_COPY.restart].join('\n'),
     },
     shutdown: {
       title: 'Shutting down',
       detail: () => 'The turntable is powering off. Press the power button to start it again.',
     },
+  };
+
+  // What to tell the person to do, by the `remedy` the server sends with an error.
+  const REMEDY_COPY = {
+    estop: 'Press and release the e-stop to try again, or restart the turntable.',
+    power_button: 'Press the power button to try again.',
+    restart: 'Restart the turntable to recover.',
   };
 
   const $ = (id) => document.getElementById(id);
@@ -80,8 +86,8 @@
   };
 
   let machineState = 'unknown';   // what the server last told us (or unknown / disconnected)
-  let stateMessage = '';          // the `message` that came with an `error` state
-  let stateRecoverable = false;   // whether the e-stop can clear that error
+  let stateErrors = [];           // the error messages that came with an `error` state, most important first
+  let stateRemedy = '';           // the one thing to do about them: 'estop', 'power_button' or 'restart'
   let currentMove  = null;        // {degrees, direction} while a move is running
   let lastMove     = null;        // the most recent move that finished
   let pending      = false;       // we sent a move and the server hasn't answered yet
@@ -133,16 +139,17 @@
 
     el.status.dataset.state = shown;
     el.title.textContent = copy.title;
-    el.detail.textContent = copy.detail({ currentMove, lastMove, message: stateMessage, recoverable: stateRecoverable });
+    el.detail.textContent = copy.detail({ currentMove, lastMove, errors: stateErrors, remedy: stateRemedy });
 
     // Only "ready" turns the controls on, and only if we aren't mid-send.
     el.controls.disabled = !(shown === 'ready' && !pending);
   }
 
-  function setState(state, message, recoverable) {
+  function setState(state, data) {
     machineState = state;
-    stateMessage = typeof message === 'string' ? message : '';
-    stateRecoverable = recoverable === true;
+    const errors = data && Array.isArray(data.errors) ? data.errors : [data && data.message];
+    stateErrors = errors.filter((m) => typeof m === 'string' && m);
+    stateRemedy = data && typeof data.remedy === 'string' ? data.remedy : (data && data.recoverable === true ? 'estop' : 'restart');
     if (state !== 'moving') currentMove = null;
     render();
   }
@@ -193,7 +200,7 @@
 
   socket.on('machine_status', (data) => {
     clearPending();
-    setState(data && data.state, data && data.message, data && data.recoverable);
+    setState(data && data.state, data);
   });
 
   socket.on('move_started', (data) => {

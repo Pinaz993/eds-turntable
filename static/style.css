@@ -298,3 +298,6 @@ fieldset:disabled { opacity: 0.45; }
 @media (prefers-reduced-motion: reduce) {
   .swatch.flash { animation: none; }
 }
+
+/* An error panel can list more than one error. control.js separates them with newlines. */
+.status[data-state="error"] #status-detail { white-space: pre-line; }

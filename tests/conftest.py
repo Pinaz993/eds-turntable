@@ -202,8 +202,7 @@ def server(machine, monkeypatch):
     import turntable_server as srv
     from lcnc_bridge import LinuxCNCBridge
 
-    srv._system_error = ''
-    srv._error_recoverable = True
+    srv._errors = []
     srv._booted = True
     srv._in_estop = False
     srv._shutting_down = False

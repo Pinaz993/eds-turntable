@@ -146,10 +146,19 @@ def test_rejected_command_never_hides_an_error_led(server):
 
 # --- errors -----------------------------------------------------------------
 
-def test_first_error_wins_under_concurrency(server, monkeypatch):
+def _record_publishes(server, monkeypatch):
     published = []
     # noinspection PyUnresolvedReferences
-    monkeypatch.setattr(server, '_publish_state', lambda: published.append(1))
+    monkeypatch.setattr(server, '_publish_state', lambda: published.append(server._current_state()))
+    return published
+
+
+def _messages(server):
+    return [e.message for e in server._errors]
+
+
+def test_two_errors_are_kept_under_concurrency(server, monkeypatch):
+    published = _record_publishes(server, monkeypatch)
     barrier = threading.Barrier(16)
 
     def fail(i):
@@ -159,13 +168,87 @@ def test_first_error_wins_under_concurrency(server, monkeypatch):
     threads = [threading.Thread(target=fail, args=(i,)) for i in range(16)]
     [t.start() for t in threads]
     [t.join() for t in threads]
-    assert server._system_error.startswith('error ')
-    assert len(published) == 1
+    assert len(server._errors) == server.MAX_ERRORS == 2
+    assert len(published) == 2                  # one per error shown; the other 14 stay quiet
 
 
 def test_error_state_reports_recoverability(server):
     server.on_error('x', recoverable=False)
-    assert server._current_state() == {'state': 'error', 'message': 'x', 'recoverable': False}
+    assert server._current_state() == {'state': 'error', 'message': 'x', 'errors': ['x'],
+                                       'recoverable': False, 'remedy': 'restart'}
+
+
+def test_ties_go_to_the_older_error(server, monkeypatch):
+    published = _record_publishes(server, monkeypatch)
+    for name in ('first', 'second', 'third'):
+        server.on_error(name)
+    assert _messages(server) == ['first', 'second']
+    assert len(published) == 2                  # 'third' is logged but not announced
+
+
+def test_a_more_important_error_displaces_a_lesser_one(server):
+    server.on_error('first')
+    server.on_error('second')
+    server.on_error('no network', recoverable=False)
+    assert _messages(server) == ['no network', 'first']
+    assert server._current_state()['remedy'] == 'restart'
+
+
+def test_an_error_that_needs_a_restart_is_always_kept(server):
+    for name in ('a', 'b', 'c'):
+        server.on_error(name)
+    server.on_error('shutdown failed', kind='shutdown')
+    server.on_error('gone for good', recoverable=False)
+    assert 'gone for good' in _messages(server)
+    assert server._current_state()['recoverable'] is False
+
+
+def test_a_repeated_error_is_ignored(server, monkeypatch):
+    published = _record_publishes(server, monkeypatch)
+    server.on_error('boom')
+    server.on_error('boom')
+    assert _messages(server) == ['boom']
+    assert len(published) == 1
+
+
+def test_a_failed_shutdown_leads_and_sets_the_remedy(server):
+    server.on_error('no network', recoverable=False)
+    server.on_error('shutdown failed', kind='shutdown')
+    state = server._current_state()
+    assert state['errors'] == ['shutdown failed', 'no network']
+    assert state['remedy'] == 'power_button'
+    assert state['recoverable'] is False        # the e-stop still won't clear everything
+
+
+def test_failed_shutdown_with_an_existing_error_shows_both(server, monkeypatch):
+    # Pi test plan 4.3: the page used to stay on "Shutting down" because the first error was kept
+    # and nothing was announced for the new one.
+    server.on_error('Drives disabled without an e-stop')
+    published = _record_publishes(server, monkeypatch)
+    monkeypatch.setattr(server.subprocess, 'run', _fake_run(returncode=1, stderr='no sudo'))
+    server._shutdown_sequence()
+    assert published[0] == {'state': 'shutdown'}
+    last = published[-1]
+    assert last['state'] == 'error'
+    assert last['errors'][1] == 'Drives disabled without an e-stop'
+    assert last['errors'][0].startswith('The shutdown command failed')
+    assert last['remedy'] == 'power_button'
+    assert not server._shutting_down
+
+
+def test_a_shutdown_retry_replaces_the_earlier_failure(server, monkeypatch):
+    monkeypatch.setattr(server.subprocess, 'run', _fake_run(returncode=1, stderr='no sudo'))
+    server._shutdown_sequence()
+    server._shutdown_sequence()
+    assert len([e for e in server._errors if e.kind == 'shutdown']) == 1
+
+
+def test_a_shutdown_that_works_leaves_no_stale_failure(server, monkeypatch):
+    monkeypatch.setattr(server.subprocess, 'run', _fake_run(returncode=1, stderr='no sudo'))
+    server._shutdown_sequence()
+    monkeypatch.setattr(server.subprocess, 'run', _fake_run())
+    server._shutdown_sequence()
+    assert not server._errors
 
 
 # --- shutdown ---------------------------------------------------------------
@@ -207,22 +290,6 @@ def test_failed_shutdown_is_reported_not_left_stuck(server, monkeypatch, run):
     state = server._current_state()
     assert state['state'] == 'error'
     assert 'shutdown' in state['message'].lower()
-    assert not server._shutting_down
-
-
-def test_failed_shutdown_with_an_existing_error_leaves_shutdown_state(server, monkeypatch):
-    # Pi test plan 4.3: on_error() keeps the first error and announces nothing, so the failed
-    # shutdown used to leave clients on "Shutting down".
-    server.on_error('Drives disabled without an e-stop')
-    published = []
-    real_publish = server._publish_state
-    monkeypatch.setattr(server, '_publish_state',
-                        lambda: (published.append(server._current_state()), real_publish()))
-    monkeypatch.setattr(server.subprocess, 'run', _fake_run(returncode=1, stderr='sudo: a password is required'))
-    server._shutdown_sequence()
-    assert published[0] == {'state': 'shutdown'}
-    assert published[-1]['state'] == 'error'
-    assert published[-1]['message'] == 'Drives disabled without an e-stop'
     assert not server._shutting_down
 
 

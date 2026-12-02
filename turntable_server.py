@@ -15,6 +15,7 @@ import threading
 import time
 import traceback
 import linuxcnc
+from dataclasses import dataclass
 from flask import Flask, render_template, request, abort
 from flask_socketio import SocketIO, emit
 from lcnc_bridge import LinuxCNCBridge
@@ -167,13 +168,40 @@ bridge: LinuxCNCBridge
 # disagree with each other.
 # ---------------------------------------------------------------------------
 
-# The error currently stopping the machine.
-# In an ideal world, this is always an empty variable.
-# Unfortunately, we don't live in an ideal world.
-_system_error: str = ''
-# Whether pressing and releasing the e-stop can clear that error. True for faults in the machine
-# (LinuxCNC refused a command, a move failed). False for faults the e-stop can't touch (no network).
-_error_recoverable: bool = True
+@dataclass(frozen=True)
+class _Error:
+    """
+    One reason the machine can't take commands.
+
+    `recoverable` says whether pressing and releasing the e-stop can clear it. True for faults in the
+    machine (LinuxCNC refused a command, a move failed). False for faults the e-stop can't touch
+    (no network). `kind` is 'shutdown' for a failed shutdown and 'fault' for everything else.
+    """
+    message: str
+    recoverable: bool = True
+    kind: str = 'fault'
+
+    @property
+    def priority(self) -> int:
+        """Higher is more important. A failed shutdown answers what the user just did, so it leads."""
+        if self.kind == 'shutdown':
+            return 2
+        return 0 if self.recoverable else 1
+
+    @property
+    def remedy(self) -> str:
+        """What the user should do about it. The client turns this into the instruction it shows."""
+        if self.kind == 'shutdown':
+            return 'power_button'
+        return 'estop' if self.recoverable else 'restart'
+
+# The errors currently stopping the machine, most important first. In an ideal world, this is always
+# empty. Unfortunately, we don't live in an ideal world. The list is replaced, never changed in place,
+# so a reader always sees a complete snapshot.
+_errors: list[_Error] = []
+# How many errors we show. More than this would overload the person reading the panel. The rest are
+# still logged when they happen.
+MAX_ERRORS = 2
 # True once the machine has completed its startup sequence. Cleared while recovering from an e-stop.
 _booted: bool = False
 # True while the e-stop is engaged.
@@ -190,8 +218,8 @@ _move_lock = threading.Lock()
 # Makes "has a shutdown already begun?" and "begin one" a single step, so two button presses
 # at the same instant can't both start a shutdown.
 _shutdown_lock = threading.Lock()
-# Makes "is there already an error?" and "record this one" a single step, so the first error
-# really is the one that is kept, even when several threads fail at once.
+# Makes "which errors do we have?" and "record this one" a single step, so the errors we keep
+# are the same however several threads interleave when they fail at once.
 _error_lock = threading.Lock()
 
 # Maps each machine state to the LED status that communicates it.
@@ -220,8 +248,15 @@ def _current_state() -> dict:
     """
     if _shutting_down:
         return {'state': 'shutdown'}
-    if _system_error:
-        return {'state': 'error', 'message': _system_error, 'recoverable': _error_recoverable}
+    errors = _errors
+    if errors:
+        return {
+            'state': 'error',
+            'message': errors[0].message,                       # the most important one
+            'errors': [e.message for e in errors],              # every one we show, most important first
+            'recoverable': all(e.recoverable for e in errors),  # false if any shown error needs a restart
+            'remedy': errors[0].remedy,                         # a single instruction, for the top error
+        }
     if _in_estop:
         return {'state': 'estop'}
     if not _booted:
@@ -337,23 +372,28 @@ def on_move_aborted():
 
 # Called when the machine encounters an error that stops it accepting commands.
 # `recoverable` says whether an e-stop press-and-release can clear it (see _monitor_estop).
-def on_error(message: str, recoverable: bool = True) -> bool:
-    """Returns True if this error was recorded and announced, False if an earlier error was kept."""
+# `kind` is 'shutdown' for a failed shutdown, and 'fault' for anything else.
+#
+# We show the MAX_ERRORS most important errors. Ties go to the older one, which is the more likely root
+# cause. An error that doesn't make the cut is only logged, and nothing is announced for it.
+def on_error(message: str, recoverable: bool = True, kind: str = 'fault'):
+    new = _Error(message, recoverable, kind)
     # Log right away, in case anything else goes wrong
-    print(f"[ERROR] {message} ({'clearable with e-stop' if recoverable else 'needs a restart'})", flush=True)
-    # We have global variables for these.
-    global _system_error, _error_recoverable
+    print(f"[ERROR] {message} ({new.remedy})", flush=True)
+    # We have a global variable for this.
+    global _errors
     with _error_lock:
-        # Already stuck in an error? Keep the first (most likely root-cause) message,
-        # and don't spam the clients with repeats.
-        if _system_error:
-            return False
-        _system_error = message
-        _error_recoverable = recoverable
+        # The same thing reported again (and again) isn't news.
+        if any(e.message == message for e in _errors):
+            return
+        # The sort is stable, so equal priorities stay in the order they arrived.
+        ranked = sorted(_errors + [new], key=lambda e: -e.priority)[:MAX_ERRORS]
+        if not any(e is new for e in ranked):
+            return
+        _errors = ranked
     # Let anyone who cares know.
     # Set the LED and inform all clients that the machine cannot accept further commands without a restart.
     _publish_state()
-    return True
 # End on_error()
 
 # Safety net for every thread started through `threading` (including Socket.IO background tasks).
@@ -523,7 +563,7 @@ def _monitor_estop():
     Continuously poll LinuxCNC stat for e-stop state changes.
     Designed for use in a background thread.
     """
-    global _estop_monitor_running, _in_estop, _booted, _system_error, _monitor_thread_ident
+    global _estop_monitor_running, _in_estop, _booted, _errors, _monitor_thread_ident
     _estop_monitor_running = True
     _monitor_thread_ident = threading.get_ident()
     # Loop for as long as we are supposed to monitor.
@@ -563,13 +603,14 @@ def _monitor_estop():
                     _in_estop = True
                     # Whatever move was running is dead. Don't let a stuck busy flag outlive it.
                     bridge.clear_busy()
-                    # An e-stop acts as a fault reset, like on a real machine: it clears a recoverable
-                    # error, and releasing it runs the full startup sequence again. If the fault is
+                    # An e-stop acts as a fault reset, like on a real machine: it clears recoverable
+                    # errors, and releasing it runs the full startup sequence again. If the fault is
                     # still there, startup fails and the error comes straight back.
                     with _error_lock:
-                        if _system_error and _error_recoverable:
-                            print(f"E-stop engaged: clearing error ({_system_error})", flush=True)
-                            _system_error = ''
+                        for error in _errors:
+                            if error.recoverable:
+                                print(f"E-stop engaged: clearing error ({error.message})", flush=True)
+                        _errors = [e for e in _errors if not e.recoverable]
                     # Set the LED to inform the user, and inform all connected clients
                     _publish_state()
                 # End if currently_estopped and not _in_estop
@@ -591,13 +632,13 @@ def _monitor_estop():
                         # Error out the machine.
                         on_error(str(exc))
 
-                elif (_booted and not _in_estop and not _shutting_down and not _system_error
+                elif (_booted and not _in_estop and not _shutting_down and not _errors
                       and not bridge.status.enabled):
                     # Booted, no e-stop, nothing already wrong, and yet the drives are off: LinuxCNC dropped
                     # them itself (following error, drive fault). Without this the state would stay "ready"
                     # until the next move silently failed. An e-stop press-and-release re-runs startup,
                     # which re-enables the machine, so the error is recoverable.
-                    # `not _system_error` also keeps this from re-logging every poll.
+                    # `not _errors` also keeps this from re-logging every poll.
                     on_error("Drives disabled without an e-stop (following error or drive fault)")
 
             except (linuxcnc.error, SystemError) as exc:
@@ -755,13 +796,17 @@ def _shutdown_sequence():
     Set the LED, broadcast a shutdown notice to all connected clients, wait briefly for
     sockets to flush, then halt the system. Runs as a background thread.
     """
-    global _shutting_down
+    global _shutting_down, _errors
     # Already on our way down? Don't do it twice (e.g. a second button press).
     with _shutdown_lock:
         if _shutting_down:
             return
         _shutting_down = True
     print("Shutdown requested over control socket.", flush=True)
+    # This attempt replaces any earlier failed one, so a retry that fails again doesn't stack up
+    # duplicates, and one that works doesn't leave a stale failure behind.
+    with _error_lock:
+        _errors = [e for e in _errors if e.kind != 'shutdown']
     # Update the LED and let all clients know.
     _publish_state()
     socketio.sleep(3)
@@ -779,10 +824,8 @@ def _shutdown_sequence():
         print(f"[ERROR] Shutdown command failed ({failure})", flush=True)
         with _shutdown_lock:
             _shutting_down = False
-        # If an earlier error is already showing, on_error() keeps it and announces nothing, so
-        # the "shutdown" state we published above would never be replaced. Announce it ourselves.
-        if not on_error(f"The shutdown command failed ({failure}). The turntable is still running."):
-            _publish_state()
+        # It outranks every other error, so it always makes the list, and on_error() always announces it.
+        on_error(f"The shutdown command failed ({failure}). The turntable is still running.", kind='shutdown')
 # End _shutdown_sequence()
 
 def _control_listener():
@@ -914,16 +957,16 @@ def _startup():
     """
     # Resolve the allowed network first — the subnet filter is closed until this succeeds.
     _init_network()
-    # If _init_network() hit an unrecoverable error, _system_error will be set.
+    # If _init_network() hit an unrecoverable error, _errors won't be empty.
     # Don't proceed to LinuxCNC startup in that case.
-    if _system_error:
+    if _errors:
         return
     # Keep following eth0 from here on, so a changed lease can't quietly lock everyone out.
     socketio.start_background_task(_watch_network)
     # Now bring LinuxCNC up.
     bridge.startup()
     # The monitor only helps when the e-stop can clear the failure. Otherwise, skip it.
-    if _system_error and not _error_recoverable:
+    if any(not e.recoverable for e in _errors):
         return
     # E-stop monitor runs independently for its entire lifetime. It also runs after a recoverable
     # startup failure, because pressing the e-stop is how the user retries.

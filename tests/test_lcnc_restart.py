@@ -58,7 +58,7 @@ def run_monitor(srv, monkeypatch, iterations):
 def test_poll_failure_is_not_an_engine_error(mon, monkeypatch):
     script_polls(mon, monkeypatch, ['fail'] * 5)
     run_monitor(mon, monkeypatch, 5)
-    assert mon._system_error == ''            # not blamed on the engine, so nothing "clearable with e-stop"
+    assert not mon._errors            # not blamed on the engine, so nothing "clearable with e-stop"
     assert mon._current_state()['state'] == 'booting'
     assert mon.reconnects                     # the dead connection was rebuilt
 
@@ -69,7 +69,7 @@ def test_machine_comes_back_by_itself(mon, monkeypatch):
     assert mon.states[:1] == ['booting']
     assert mon.startups == [1]                # startup re-run exactly once
     assert mon._current_state()['state'] == 'ready'
-    assert mon._system_error == ''
+    assert not mon._errors
 
 
 def test_a_move_in_progress_is_abandoned(mon, monkeypatch):
@@ -86,7 +86,7 @@ def test_service_restart_restarts_the_server(mon, monkeypatch):
     assert 'booting' in mon.states            # no longer claims to be ready
     assert mon.restarts == [(mon.os.getpid(), mon.signal.SIGTERM)]   # asked once, via the clean exit
     assert not mon.startups and not mon.reconnects   # no in-process attempt on the old connection
-    assert mon._system_error == ''
+    assert not mon._errors
 
 
 def test_server_restart_waits_for_the_delay(mon, monkeypatch):
@@ -129,3 +129,12 @@ def test_read_invocation(server, monkeypatch, result, expected):
         return result
     monkeypatch.setattr(server.subprocess, 'run', fake_run)
     assert server._read_lcnc_invocation() == expected
+
+
+def test_estop_clears_recoverable_errors_and_keeps_the_rest(mon, monkeypatch):
+    mon.on_error('no network', recoverable=False)
+    mon.on_error('drives disabled')
+    monkeypatch.setattr(type(mon.bridge.status), 'estop', property(lambda self: True))
+    run_monitor(mon, monkeypatch, 1)
+    assert [e.message for e in mon._errors] == ['no network']
+    assert mon._current_state()['remedy'] == 'restart'
