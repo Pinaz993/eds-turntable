@@ -337,7 +337,8 @@ def on_move_aborted():
 
 # Called when the machine encounters an error that stops it accepting commands.
 # `recoverable` says whether an e-stop press-and-release can clear it (see _monitor_estop).
-def on_error(message: str, recoverable: bool = True):
+def on_error(message: str, recoverable: bool = True) -> bool:
+    """Returns True if this error was recorded and announced, False if an earlier error was kept."""
     # Log right away, in case anything else goes wrong
     print(f"[ERROR] {message} ({'clearable with e-stop' if recoverable else 'needs a restart'})", flush=True)
     # We have global variables for these.
@@ -346,12 +347,13 @@ def on_error(message: str, recoverable: bool = True):
         # Already stuck in an error? Keep the first (most likely root-cause) message,
         # and don't spam the clients with repeats.
         if _system_error:
-            return
+            return False
         _system_error = message
         _error_recoverable = recoverable
     # Let anyone who cares know.
     # Set the LED and inform all clients that the machine cannot accept further commands without a restart.
     _publish_state()
+    return True
 # End on_error()
 
 # Safety net for every thread started through `threading` (including Socket.IO background tasks).
@@ -777,7 +779,10 @@ def _shutdown_sequence():
         print(f"[ERROR] Shutdown command failed ({failure})", flush=True)
         with _shutdown_lock:
             _shutting_down = False
-        on_error(f"The shutdown command failed ({failure}). The turntable is still running.")
+        # If an earlier error is already showing, on_error() keeps it and announces nothing, so
+        # the "shutdown" state we published above would never be replaced. Announce it ourselves.
+        if not on_error(f"The shutdown command failed ({failure}). The turntable is still running."):
+            _publish_state()
 # End _shutdown_sequence()
 
 def _control_listener():

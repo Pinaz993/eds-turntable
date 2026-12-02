@@ -210,6 +210,22 @@ def test_failed_shutdown_is_reported_not_left_stuck(server, monkeypatch, run):
     assert not server._shutting_down
 
 
+def test_failed_shutdown_with_an_existing_error_leaves_shutdown_state(server, monkeypatch):
+    # Pi test plan 4.3: on_error() keeps the first error and announces nothing, so the failed
+    # shutdown used to leave clients on "Shutting down".
+    server.on_error('Drives disabled without an e-stop')
+    published = []
+    real_publish = server._publish_state
+    monkeypatch.setattr(server, '_publish_state',
+                        lambda: (published.append(server._current_state()), real_publish()))
+    monkeypatch.setattr(server.subprocess, 'run', _fake_run(returncode=1, stderr='sudo: a password is required'))
+    server._shutdown_sequence()
+    assert published[0] == {'state': 'shutdown'}
+    assert published[-1]['state'] == 'error'
+    assert published[-1]['message'] == 'Drives disabled without an e-stop'
+    assert not server._shutting_down
+
+
 def test_shutdown_command_matches_sudoers_entry():
     from pathlib import Path
     import turntable_server

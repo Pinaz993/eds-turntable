@@ -51,7 +51,7 @@ Run as the `turntable` user unless noted. Watch the journal in a second terminal
 |---|-------|--------|--------|
 | 4.1 | `echo hi \| socat - UNIX-CONNECT:/run/turntable/control.sock` | replies `unknown command`, nothing else happens | pass|
 | 4.2 | `sudo mv /etc/sudoers.d/turntable-shutdown /root/`, press button | red/blue for 3 s, then red blinking error "shutdown command failed"; page not stuck on shutdown | pass|
-| 4.3 | Same as 4.2 but with an error already showing (do 3.1 first, leave it) | the page leaves "Shutting down". **Expected to FAIL today**: known bug, `on_error` returns early without publishing | failed|
+| 4.3 | Same as 4.2 but with an error already showing (do 3.1 first, leave it) | the page leaves "Shutting down" and shows the existing error (the first error is kept) | |
 | 4.4 | Restore the sudoers file. Stop the server, press button | direct fallback shutdown works | pass|
 | 4.5 | Restart the server. Press button | red/blue LED, page shows shutdown, Pi halts (do this last) | pass|
 
