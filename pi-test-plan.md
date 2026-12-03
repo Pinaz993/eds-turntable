@@ -50,8 +50,8 @@ Run as the `turntable` user unless noted. Watch the journal in a second terminal
 | # | Steps | Expect | Result |
 |---|-------|--------|--------|
 | 4.1 | `echo hi \| socat - UNIX-CONNECT:/run/turntable/control.sock` | replies `unknown command`, nothing else happens | pass|
-| 4.2 | `sudo mv /etc/sudoers.d/turntable-shutdown /root/`, press button | red/blue for 3 s, then red blinking error "shutdown command failed"; page not stuck on shutdown | pass|
-| 4.3 | Same as 4.2 but with an error already showing (do 3.1 first, leave it) | the page leaves "Shutting down" and lists two errors: the shutdown failure first, then the one from 3.1. The one instruction is "Press the power button to try again." Pressing the button again retries and replaces the shutdown failure; pressing and releasing the e-stop clears both | |
+| 4.2 | `sudo mv /etc/sudoers.d/turntable-shutdown /root/; sudo -k`, press button | red/blue for 3 s, then red blinking error "shutdown command failed"; page not stuck on shutdown | pass|
+| 4.3 | Same as 4.2 but with an error already showing (do 3.1 first, leave it) | the page leaves "Shutting down" and lists two errors: the shutdown failure first, then the one from 3.1. The one instruction is "Press the power button to try again." Pressing the button again retries and replaces the shutdown failure; pressing and releasing the e-stop clears both | pass|
 | 4.4 | Restore the sudoers file. Stop the server, press button | direct fallback shutdown works | pass|
 | 4.5 | Restart the server. Press button | red/blue LED, page shows shutdown, Pi halts (do this last) | pass|
 
