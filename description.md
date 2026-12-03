@@ -158,10 +158,12 @@ simultaneous commands from several clients can't both be accepted).
    network or LinuxCNC are up.
 5. One background thread (`_startup`) runs, in order:
    1. `_init_network()` — reads eth0's address and netmask from the kernel and sets
-      `ALLOWED_NETWORK`. Retries 40× at 3 s intervals (two minutes, so a slow DHCP server
-      doesn't force a restart); on failure calls `on_error`. On success a `_watch_network`
-      thread starts: every 30 s it re-reads eth0 and adopts a changed network (a failed read
-      keeps the old one).
+      `ALLOWED_NETWORK`. Retries every 3 s **with no limit**, so a slow DHCP server or a cable
+      plugged in minutes (or days) after power-up needs no restart. It never raises an error;
+      until eth0 has an address the subnet filter stays closed and the machine stays in
+      `booting` (the log notes the wait on the first attempt, then every ~60 s). Once it
+      succeeds a `_watch_network` thread starts: every 30 s it re-reads eth0 and adopts a changed
+      network (a failed read keeps the old one).
    2. `bridge.startup()` — retried up to 10 × 30 s if LinuxCNC isn't reachable yet, then
       ESTOP reset → enable → manual mode → **joint mode** → home joint 0
       → MDI mode, then `on_ready()`. (The old forced ESTOP-cycle workaround is gone; all NML
@@ -276,8 +278,8 @@ every error is logged when it happens, shown or not.
   enable state, not a sensor on the driver: the hardware has no feedback, so the Pi cannot
   tell if power to the stepper driver is lost, except when the e-stop does it. The error
   text mentions a following error or drive fault, which is a guess at the cause.
-- **Not recoverable**: no network address on eth0, LinuxCNC never reachable at startup, or a
-  crashed server thread. An e-stop can't help; restart.
+- **Not recoverable**: LinuxCNC never reachable at startup, or a
+  crashed server thread. (A missing network is not an error: startup waits for it.) An e-stop can't help; restart.
 - An e-stop clears every recoverable error and leaves the rest.
 - Errors where LinuxCNC itself is unreachable (NML never came up) can't be cleared this
   way, since the e-stop can't be read either. Restart.
@@ -340,7 +342,7 @@ What keeps the unit running unattended, and what each piece does and does not co
 - **LED.** One expiry timer at a time (a newer status cancels the old one; timers are
   daemons), all LED changes under a lock, and a rejected-command flash never replaces an
   e-stop, error or shutdown indication.
-- **Network.** Longer initial wait, and the subnet filter follows DHCP changes while running.
+- **Network.** Startup waits for eth0 indefinitely (no error, no restart needed), and the subnet filter follows DHCP changes while running.
 - **Power button.** 50 ms `bounce_time` against contact bounce and electrical noise from the
   stepper wiring; an exception in the fallback shutdown can't kill the button's event thread.
 

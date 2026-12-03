@@ -26,11 +26,13 @@ from led import StatusLED
 # Configuration
 # ---------------------------------------------------------------------------
 
-# How many times to retry getting the interface network before giving up. Two minutes in
-# total: a slow DHCP server shouldn't leave the machine needing a restart.
-NETWORK_RETRY_ATTEMPTS = 40
-# How long to wait between retries, in seconds.
+# How long to wait between attempts to read eth0's network at boot, in seconds. There is no limit
+# on the number of attempts: a slow DHCP server, or a cable that is plugged in minutes after
+# power-up, must not leave the machine needing a restart.
 NETWORK_RETRY_DELAY_SEC = 3
+# While waiting for eth0, only every this-many-th attempt is logged (the first always is), so a
+# cable left out for days doesn't flood the journal.
+NETWORK_LOG_EVERY = 20
 # Once the network is known, how often to check that eth0 still has the same one (a DHCP
 # lease can move the machine to a different subnet while it runs).
 NETWORK_REFRESH_SEC = 30
@@ -88,14 +90,18 @@ ALLOWED_NETWORK: ipaddress.IPv4Network | None = None
 
 def _init_network():
     """
-    Attempt to get the interface network, retrying on failure.
-    Intended to run in the startup background thread alongside bridge.startup().
-    Sets ALLOWED_NETWORK on success, calls on_error() and returns on failure.
+    Wait for eth0 to have a network, however long that takes.
+    Intended to run in the startup background thread ahead of bridge.startup().
+    Sets ALLOWED_NETWORK and returns once eth0 has an address. Never gives up and never raises
+    an error: a missing cable is not a fault the machine needs a restart to recover from. Until
+    it is plugged in, the subnet filter stays closed and the machine stays in `booting`.
     """
     global ALLOWED_NETWORK
     # Log the stage we're in:
     print("Initializing network...", flush=True)
-    for attempt in range(1, NETWORK_RETRY_ATTEMPTS + 1):
+    attempt = 0
+    while True:
+        attempt += 1
         # Try to get the network address for the Ethernet port.
         network = _get_interface_network('eth0')
         # Do we have a network address to work with?
@@ -105,21 +111,11 @@ def _init_network():
             # Log our address and prefix length
             print(f"Network Ready: {network.with_prefixlen}", flush=True)
             return
-        # If not, then the network stack isn't usable yet.
-        # Have we already tried the maximum number of times?
-        if attempt < NETWORK_RETRY_ATTEMPTS:
-            # Log it.
-            print(f"eth0 not yet ready, attempt {attempt}/{NETWORK_RETRY_ATTEMPTS}. retrying in {NETWORK_RETRY_DELAY_SEC}s...", flush=True)
-            # Wait, and try again.
-            socketio.sleep(NETWORK_RETRY_DELAY_SEC)
-    # We've exhausted all retries without getting a real address. Error out.
-    on_error(
-        f"Could not get network address for eth0 after "
-        f"{NETWORK_RETRY_ATTEMPTS} attempts. "
-        f"The machine cannot accept commands until this is resolved. "
-        f"Please check the network connection and restart.",
-        recoverable=False,
-    )
+        # If not, then the network stack isn't usable yet. Say so now and then, and wait.
+        if attempt == 1 or attempt % NETWORK_LOG_EVERY == 0:
+            print(f"eth0 has no address yet (attempt {attempt}). Waiting for the cable or DHCP; "
+                  f"retrying every {NETWORK_RETRY_DELAY_SEC}s...", flush=True)
+        socketio.sleep(NETWORK_RETRY_DELAY_SEC)
 # End _init_network()
 
 def _refresh_network() -> bool:
@@ -956,11 +952,8 @@ def _startup():
     Designed for use in the startup background thread.
     """
     # Resolve the allowed network first — the subnet filter is closed until this succeeds.
+    # This waits as long as it takes (e.g. the cable is plugged in late) and never fails.
     _init_network()
-    # If _init_network() hit an unrecoverable error, _errors won't be empty.
-    # Don't proceed to LinuxCNC startup in that case.
-    if _errors:
-        return
     # Keep following eth0 from here on, so a changed lease can't quietly lock everyone out.
     socketio.start_background_task(_watch_network)
     # Now bring LinuxCNC up.

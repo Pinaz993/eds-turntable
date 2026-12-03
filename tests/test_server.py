@@ -322,6 +322,30 @@ def test_failed_network_read_keeps_the_old_network(server, monkeypatch):
     assert server.ALLOWED_NETWORK == before
 
 
+def test_init_network_waits_for_a_late_cable_without_erroring(server, monkeypatch):
+    """Test plan 5.3: no cable for a long time (far past the old 2 min limit), then plugged in."""
+    late = ipaddress.IPv4Network('192.168.7.0/24')
+    reads = []
+
+    def fake_read(_iface='eth0'):
+        reads.append(1)
+        return late if len(reads) > 500 else None
+
+    sleeps = []
+    # noinspection PyUnresolvedReferences
+    monkeypatch.setattr(server, '_get_interface_network', fake_read)
+    monkeypatch.setattr(server.socketio, 'sleep', lambda s=0: sleeps.append(s))
+    server.ALLOWED_NETWORK = None
+    server._errors = []
+
+    server._init_network()
+
+    assert len(reads) == 501
+    assert server.ALLOWED_NETWORK == late
+    assert server._errors == []  # never became an error, so nothing needs a restart
+    assert all(s == server.NETWORK_RETRY_DELAY_SEC for s in sleeps)
+
+
 # --- watchdog ---------------------------------------------------------------
 
 def test_monitor_health(server):

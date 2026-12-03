@@ -60,7 +60,7 @@ Run as the `turntable` user unless noted. Watch the journal in a second terminal
 |---|-------|--------|--------|
 | 5.1 | Load the page from a LAN client | loads | pass|
 | 5.2 | Load it from outside the subnet (other VLAN/VPN), if available | 403 | u/n|
-| 5.3 | Boot with the Ethernet cable out for more than 2 min, then plug it in | **Expected to FAIL today**: red blinking, never recovers without a restart. Confirms open item #6 | fail|
+| 5.3 | Boot with the Ethernet cable out for more than 2 min, then plug it in | LED stays in the booting pattern (no red) the whole time; within a few seconds of plugging in, the page loads and the machine reaches `ready` with no restart. Journal shows `eth0 has no address yet` while waiting | |
 
 ## 6. Platform
 | # | Check | Expect | Result |
